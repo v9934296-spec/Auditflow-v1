@@ -1,6 +1,7 @@
 import { indexRepo } from "@/lib/analysis/files";
 import { extractTarball, IngestLimitError } from "@/lib/analysis/ingest";
 import { AnthropicProvider } from "@/lib/analysis/llm/anthropic";
+import type { UsageRecord } from "@/lib/analysis/llm/provider";
 import { analyzeRepository, type AnalysisResult, type PreviousFinding } from "@/lib/analysis/pipeline";
 import type { Finding } from "@/lib/analysis/types";
 import { LIMITS } from "@/lib/config/plans";
@@ -181,7 +182,23 @@ export async function runAudit(auditId: string): Promise<{ status: "completed" |
       if (spendErr) return false; // fail closed
       return Number(spent) + estimateUsd <= env.DAILY_AI_SPEND_CAP_USD;
     };
-    const result = await analyzeRepository(index, { kind: audit.kind, ingest: workspace.stats, provider, globalBudgetGuard, previous, changedFiles: changed, renames });
+    const onUsage = async (rec: UsageRecord) => {
+      const { error: usageErr } = await db.from("usage_ledger").insert({
+        audit_id: audit.id,
+        user_id: audit.user_id,
+        provider: rec.provider,
+        model: rec.model,
+        input_tokens: rec.inputTokens,
+        output_tokens: rec.outputTokens,
+        cost_usd: rec.costUsd,
+      });
+      if (usageErr) {
+        console.error("Failed to record incremental AI usage", audit.id, usageErr);
+        return false; // fail closed on further AI calls
+      }
+      return true;
+    };
+    const result = await analyzeRepository(index, { kind: audit.kind, ingest: workspace.stats, provider, globalBudgetGuard, onUsage, previous, changedFiles: changed, renames });
     if (!(await persist(audit, sha, result))) return { status: "skipped" };
 
     // Attempt email delivery after the dashboard alert has been persisted

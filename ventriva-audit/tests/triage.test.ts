@@ -55,6 +55,20 @@ describe("triage", () => {
     expect(f[0]!.ai).toBeUndefined();
   });
 
+  it("records usage incrementally after each call and fails closed if persistence fails", async () => {
+    const recorded: number[] = [];
+    const findings = Array.from({ length: 16 }, (_, i) => mk(i));
+    const p = new FakeProvider(() => JSON.stringify({ assessments: [] }));
+    const budget = new Budget(1, 100_000, undefined, async (rec) => {
+      recorded.push(rec.inputTokens);
+      return false; // simulate DB failure on first write -> stop before second batch
+    });
+    const out = await triageFindings(findings, p, budget, 16);
+    expect(recorded).toEqual([1000]);
+    expect(p.calls).toHaveLength(1);
+    expect(out.stoppedReason).toMatch(/Unable to record AI usage/);
+  });
+
   it("only selects suspected findings with evidence", () => {
     expect(selectForTriage([mk(1), mk(2, { tier: "verified" }), mk(3, { snippet: undefined })], 10)).toHaveLength(1);
   });

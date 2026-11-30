@@ -24,7 +24,7 @@ export async function GET(req: NextRequest) {
   // Repository selection changed from GitHub's settings page (no state is sent). Only resync
   // installations this user already owns; repo changes also arrive via the webhook.
   if (url.searchParams.get("setup_action") === "update" && !state) {
-    const { data: owned } = await supabaseAdmin().from("github_installations").select("id").eq("id", installationId).eq("user_id", user.id).maybeSingle();
+    const { data: owned } = await supabaseAdmin().from("github_installations").select("id").eq("id", installationId).eq("user_id", user.id).is("disconnected_at", null).maybeSingle();
     if (owned) await syncInstallationRepos(user.id, installationId);
     return NextResponse.redirect(new URL("/dashboard", req.url));
   }
@@ -39,7 +39,7 @@ export async function GET(req: NextRequest) {
   if (existing && existing.user_id !== user.id) return fail("This GitHub installation is already connected to another account.");
 
   const account = await getInstallation(installationId);
-  const { error } = await db.from("github_installations").upsert({ id: installationId, user_id: user.id, account_login: account.login, account_type: account.type, suspended_at: null });
+  const { error } = await db.from("github_installations").upsert({ id: installationId, user_id: user.id, account_login: account.login, account_type: account.type, suspended_at: null, disconnected_at: null });
   if (error) return fail("Could not save the installation.");
   await syncInstallationRepos(user.id, installationId);
 

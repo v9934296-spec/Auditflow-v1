@@ -48,6 +48,7 @@ export async function startAudit(userId: string, repositoryId: string, kind: Aud
 
   const { data: repo } = await db.from("repositories").select("*").eq("id", repositoryId).eq("user_id", userId).maybeSingle();
   if (!repo) throw new AuditRequestError("Repository not found.", 404);
+  if ((repo as RepositoryRow).disconnected_at) throw new AuditRequestError("This repository is disconnected from GitHub. Reconnect it to run a new scan.", 409);
 
   let previousAuditId: string | null = null;
   if (kind === "recheck") {
@@ -90,7 +91,7 @@ async function dispatchAudit(audit: AuditRow): Promise<void> {
 
 /** Push-triggered monitoring scan (Pro). Rate-limited per repository. */
 export async function maybeStartMonitorScan(repo: RepositoryRow, pushedBranch: string): Promise<"started" | "skipped"> {
-  if (!repo.monitoring_enabled || pushedBranch !== repo.default_branch) return "skipped";
+  if (repo.disconnected_at || !repo.monitoring_enabled || pushedBranch !== repo.default_branch) return "skipped";
   if (repo.last_monitor_scan_at && Date.now() - new Date(repo.last_monitor_scan_at).getTime() < PRO.monitorMinIntervalMs) return "skipped";
   const db = supabaseAdmin();
   const { count: active } = await db.from("audits").select("id", { count: "exact", head: true }).eq("repository_id", repo.id).in("status", ["queued", "running"]);
