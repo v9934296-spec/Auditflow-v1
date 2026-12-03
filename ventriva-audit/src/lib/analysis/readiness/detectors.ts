@@ -204,8 +204,8 @@ async function grepAll(ctx: Ctx, files: string[], re: RegExp, limit = 20, keepSt
   return out;
 }
 
-/** The keyword has to introduce the allowlist (`origins =`, `cors(`, …), not merely share the line. */
-const CORS_ALLOWLIST_RE = /\b(?:allow_origins|origins)\s*[:=]|\bcors\w*\s*[:=(\[]|\bCORSMiddleware\b/i;
+/** The keyword has to introduce the allowlist (`origin:`, `origins =`, `cors(`, …), not merely share the line. */
+const CORS_ALLOWLIST_RE = /\b(?:allow_origins|origins?)\s*[:=]|\bcors\w*\s*[:=(\[]|\bCORSMiddleware\b/i;
 const HTTP_CALL_RE = /\b(?:fetch|axios|httpx|requests|got|ky|superagent)\b|\.(?:get|post|put|patch|delete|head|request)\s*\(/i;
 
 function withoutLineComment(line: string): string {
@@ -231,9 +231,10 @@ function withoutLineComment(line: string): string {
 
 /**
  * True when the URL at `index` is a CORS allowlist entry rather than a request
- * target. The decision uses the statement that owns the URL (including a list
- * opened on an earlier line), so a later request in the same file is still
- * reported and a comment or path that merely contains "cors" is not.
+ * target. The decision uses the statement that owns the URL, including a list
+ * opened on an earlier line and any still-open outer bracket (`cors({ origin: […] })`),
+ * so a later request in the same file is still reported and a comment or path
+ * that merely contains "cors" is not.
  */
 function isCorsAllowlistUrl(src: string, index: number): boolean {
   const lineStart = src.lastIndexOf("\n", Math.max(0, index - 1)) + 1;
@@ -273,11 +274,15 @@ function isCorsAllowlistUrl(src: string, index: number): boolean {
     ) stack.pop();
     i++;
   }
-  const openerAt = stack[stack.length - 1];
-  if (openerAt === undefined) return false;
-  const opener = withoutLineComment(src.slice(src.lastIndexOf("\n", openerAt - 1) + 1, openerAt));
-  if (HTTP_CALL_RE.test(opener)) return false;
-  return CORS_ALLOWLIST_RE.test(opener);
+  // The innermost `[` often has no keyword; `cors(` or `origin:` may own an outer bracket.
+  // An HTTP call closer than that allowlist still owns the URL.
+  for (let frame = stack.length - 1; frame >= 0; frame--) {
+    const openerAt = stack[frame]!;
+    const opener = withoutLineComment(src.slice(src.lastIndexOf("\n", openerAt - 1) + 1, openerAt));
+    if (HTTP_CALL_RE.test(opener)) return false;
+    if (CORS_ALLOWLIST_RE.test(opener)) return true;
+  }
+  return false;
 }
 
 /** First real localhost URL per file. Allowlist entries do not consume the limit or hide a later request. */
