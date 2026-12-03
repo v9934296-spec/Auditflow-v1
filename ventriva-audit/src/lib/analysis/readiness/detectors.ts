@@ -204,9 +204,67 @@ async function grepAll(ctx: Ctx, files: string[], re: RegExp, limit = 20, keepSt
   return out;
 }
 
-/** The keyword has to introduce the allowlist (`origin:`, `origins =`, `cors(`, …), not merely share the line. */
-const CORS_ALLOWLIST_RE = /\b(?:allow_origins|origins?)\s*[:=]|\bcors\w*\s*[:=(\[]|\bCORSMiddleware\b/i;
+/** Plural and explicit CORS forms. Singular `origin` is separate so `origin: string` is not an allowlist. */
+const CORS_ALLOWLIST_RE = /\b(?:allow_origins|origins)\s*[:=]|\bcors\w*\s*[:=(\[]|\bCORSMiddleware\b/i;
 const HTTP_CALL_RE = /\b(?:fetch|axios|httpx|requests|got|ky|superagent)\b|\.(?:get|post|put|patch|delete|head|request)\s*\(/i;
+
+/**
+ * True when this fragment introduces the allowlist value at its end.
+ * `cors(`, `origins =`, and `allow_origins=` match anywhere. Singular `origin:`
+ * or `origin =` counts only while that value still owns the end of the fragment,
+ * so `handler(origin: string)` does not hide a URL later in the function.
+ */
+function introducesCorsAllowlist(segment: string): boolean {
+  if (CORS_ALLOWLIST_RE.test(segment)) return true;
+  const re = /\borigin\s*[:=]/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(segment)) !== null) {
+    if (originValueOwnsRest(segment.slice(m.index + m[0].length))) return true;
+  }
+  return false;
+}
+
+/** True when text after `origin:` / `origin =` is still that value when the slice ends. */
+function originValueOwnsRest(after: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < after.length; i++) {
+    const ch = after[i]!;
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      i++;
+      while (i < after.length) {
+        if (after[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (after[i] === quote) break;
+        i++;
+      }
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth++;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth === 0) return false;
+      depth--;
+      continue;
+    }
+    if (depth > 0) continue;
+    if (ch === "," || ch === ";") return false;
+    if (ch === "=") {
+      if (after[i + 1] === ">") continue;
+      if (after[i + 1] === "=") {
+        i++;
+        if (after[i + 1] === "=") i++;
+        continue;
+      }
+      return false;
+    }
+  }
+  return true;
+}
 
 function withoutLineComment(line: string): string {
   let quote = "";
@@ -240,7 +298,7 @@ function isCorsAllowlistUrl(src: string, index: number): boolean {
   const lineStart = src.lastIndexOf("\n", Math.max(0, index - 1)) + 1;
   const prefix = withoutLineComment(src.slice(lineStart, index));
   if (HTTP_CALL_RE.test(prefix)) return false;
-  if (CORS_ALLOWLIST_RE.test(prefix)) return true;
+  if (introducesCorsAllowlist(prefix)) return true;
 
   const stack: number[] = [];
   let i = 0;
@@ -280,7 +338,7 @@ function isCorsAllowlistUrl(src: string, index: number): boolean {
     const openerAt = stack[frame]!;
     const opener = withoutLineComment(src.slice(src.lastIndexOf("\n", openerAt - 1) + 1, openerAt));
     if (HTTP_CALL_RE.test(opener)) return false;
-    if (CORS_ALLOWLIST_RE.test(opener)) return true;
+    if (introducesCorsAllowlist(opener)) return true;
   }
   return false;
 }
