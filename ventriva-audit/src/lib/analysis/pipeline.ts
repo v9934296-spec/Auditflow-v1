@@ -23,6 +23,8 @@ export interface AnalyzeOptions {
   provider?: LlmProvider;
   /** Platform-wide spend guard (daily cap). */
   globalBudgetGuard?: (estimateUsd: number) => Promise<boolean>;
+  /** Called immediately after each LLM call so concurrent workers and failed runs still count against the daily cap. */
+  onUsage?: (record: UsageRecord) => Promise<boolean | void> | boolean | void;
   fetchImpl?: FetchLike;
   /** Findings from the audit being compared against (rechecks/monitoring). */
   previous?: PreviousFinding[];
@@ -304,7 +306,7 @@ export async function analyzeRepository(repo: RepoIndex, opts: AnalyzeOptions): 
   if (opts.previous?.length) findings = reusePriorAssessments(findings, opts.previous, opts.changedFiles, opts.renames ?? new Map());
 
   // AI triage (paid tiers only, hard budget)
-  const budget = new Budget(limits.maxAiCostUsd, limits.maxInputTokens, opts.globalBudgetGuard);
+  const budget = new Budget(limits.maxAiCostUsd, limits.maxInputTokens, opts.globalBudgetGuard, opts.onUsage);
   let aiNote: string | null = null;
   if (limits.aiEnabled && opts.provider) {
     const pending = findings.filter((f) => !f.ai);

@@ -23,6 +23,7 @@ export interface RepositoryRow {
   is_private: boolean;
   monitoring_enabled: boolean;
   last_monitor_scan_at: string | null;
+  disconnected_at: string | null;
   created_at: string;
 }
 

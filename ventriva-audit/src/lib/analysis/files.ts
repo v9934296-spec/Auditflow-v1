@@ -26,7 +26,7 @@ export const LANGUAGE_BY_EXT: Record<string, string> = {
 };
 
 /** Languages our code scanners (Semgrep rules + ESLint) actually inspect. */
-export const SCANNED_LANGUAGES = new Set(["TypeScript", "JavaScript", "Python", "SQL"]);
+export const SCANNED_LANGUAGES = new Set(["TypeScript", "JavaScript", "Python"]);
 
 export interface RepoFile {
   /** Path relative to repo root, forward slashes. */

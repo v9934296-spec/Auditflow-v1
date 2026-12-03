@@ -130,6 +130,43 @@ describe("unsupported languages stay outside the coverage ratio", async () => {
   });
 });
 
+describe("SQL migrations and readiness regex edge cases", async () => {
+  it("does not count SQL migration files as uninspected code-scanner source files", async () => {
+    const result = await analyzeRepository(memoryIndex({
+      "package-lock.json": JSON.stringify({ packages: {} }),
+      "src/app.ts": "export const ok = 1;\n",
+      "supabase/migrations/0001_init.sql": "create table public.items (id uuid primary key);\nalter table public.items enable row level security;\n",
+    }), { kind: "full_audit", fetchImpl: noVulns, disableSemgrep: true });
+    expect(result.coverage.filesInspected).toBe(1);
+    expect(result.coverage.sourceCoverage).toBe(1);
+    expect(result.coverage.sourceInventory?.notInspected).toEqual([]);
+  });
+
+  it("detects hardcoded localhost strings in JS/TS while ignoring comments", async () => {
+    const withHardcoded = await analyzeRepository(memoryIndex({
+      "src/client.ts": "const api = \"http://localhost:3000/api\";\nexport default api;\n",
+    }), { kind: "free_scan", fetchImpl: noVulns, disableSemgrep: true });
+    const finding = withHardcoded.findings.find((f) => f.ruleId === "readiness.hardcoded-localhost");
+    expect(finding).toBeDefined();
+    expect(finding?.startLine).toBe(1);
+
+    const commentOnly = await analyzeRepository(memoryIndex({
+      "src/client.ts": "// http://localhost:3000/api\nexport const ok = true;\n",
+    }), { kind: "free_scan", fetchImpl: noVulns, disableSemgrep: true });
+    expect(commentOnly.findings.find((f) => f.ruleId === "readiness.hardcoded-localhost")).toBeUndefined();
+  });
+
+  it("does not let a quote inside a regex literal blind subsequent readiness checks", async () => {
+    const result = await analyzeRepository(memoryIndex({
+      "package.json": JSON.stringify({ dependencies: { "@supabase/ssr": "^0.12.0" } }),
+      "src/server.ts": "const singleQuote = /'/;\nexport async function check(supabase: any) { return supabase.auth.getSession(); }\n",
+    }), { kind: "free_scan", fetchImpl: noVulns, disableSemgrep: true });
+    const finding = result.findings.find((f) => f.ruleId === "readiness.supabase-getsession-server");
+    expect(finding).toBeDefined();
+    expect(finding?.startLine).toBe(2);
+  });
+});
+
 describe("free scan", async () => {
   const result = await analyzeRepository(memoryIndex(vulnerableRepo()), { kind: "free_scan", fetchImpl: noVulns, disableSemgrep: true });
   it("runs no AI, no ESLint, and produces no tickets", () => {

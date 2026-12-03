@@ -38,8 +38,27 @@ function hasDep(ctx: Ctx, ...names: (string | RegExp)[]): string | null {
   return null;
 }
 
-/** Blank out string literals and comments while preserving offsets and line numbers. */
-function stripStringsAndComments(src: string): string {
+const REGEX_PREV_TOKENS = new Set([
+  "=", "(", "[", "{", ",", ":", ";", "!", "&", "|", "?", "+", "-", "*", "%", "^", "~", "<", ">",
+]);
+const REGEX_PREV_KEYWORDS = /(?:^|[^\w$])(return|case|throw|in|of|typeof|void|delete|new|yield|await|else)$/;
+
+function canStartRegex(src: string, slashIndex: number): boolean {
+  let j = slashIndex - 1;
+  while (j >= 0 && /\s/.test(src[j]!)) j--;
+  if (j < 0) return true;
+  const ch = src[j]!;
+  if (REGEX_PREV_TOKENS.has(ch)) return true;
+  const tail = src.slice(Math.max(0, j - 12), j + 1);
+  return REGEX_PREV_KEYWORDS.test(tail);
+}
+
+/**
+ * Blank out comments (and optionally string/template literals) while preserving
+ * exact character offsets and line numbers. Recognizes regex literals so quotes
+ * inside `/.../` cannot swallow subsequent code.
+ */
+export function stripStringsAndComments(src: string, keepStrings = false): string {
   let out = "";
   let i = 0;
   const n = src.length;
@@ -60,6 +79,26 @@ function stripStringsAndComments(src: string): string {
       out += " ".repeat(i - start);
       continue;
     }
+    // Regex literal
+    if (src[i] === "/" && canStartRegex(src, i)) {
+      const start = i;
+      i++;
+      let inClass = false;
+      let closed = false;
+      while (i < n && src[i] !== "\n") {
+        if (src[i] === "\\") { i += 2; continue; }
+        if (src[i] === "[") { inClass = true; i++; continue; }
+        if (src[i] === "]") { inClass = false; i++; continue; }
+        if (src[i] === "/" && !inClass) { i++; closed = true; break; }
+        i++;
+      }
+      if (closed) {
+        while (i < n && /[a-z]/i.test(src[i]!)) i++;
+        out += keepStrings ? src.slice(start, i) : " ".repeat(i - start);
+        continue;
+      }
+      i = start;
+    }
     // String / template literal
     if (src[i] === '"' || src[i] === "'" || src[i] === "`") {
       const quote = src[i];
@@ -70,7 +109,7 @@ function stripStringsAndComments(src: string): string {
         if (src[i] === quote) { i++; break; }
         i++;
       }
-      out += " ".repeat(i - start);
+      out += keepStrings ? src.slice(start, i) : " ".repeat(i - start);
       continue;
     }
     out += src[i];
@@ -82,18 +121,18 @@ function stripStringsAndComments(src: string): string {
 async function grep(ctx: Ctx, files: string[], re: RegExp, keepStrings = false): Promise<{ path: string; line: number; text: string } | null> {
   for (const p of files) {
     const raw = await ctx.repo.read(p);
-    const text = !keepStrings && p.match(/\.(ts|tsx|js|jsx|mjs|cjs)$/) ? stripStringsAndComments(raw) : raw;
+    const text = p.match(/\.(ts|tsx|js|jsx|mjs|cjs)$/) ? stripStringsAndComments(raw, keepStrings) : raw;
     const m = re.exec(text);
     if (m) return { path: p, line: lineOf(raw, m.index), text: raw };
   }
   return null;
 }
 
-async function grepAll(ctx: Ctx, files: string[], re: RegExp, limit = 20): Promise<{ path: string; line: number; text: string }[]> {
+async function grepAll(ctx: Ctx, files: string[], re: RegExp, limit = 20, keepStrings = false): Promise<{ path: string; line: number; text: string }[]> {
   const out: { path: string; line: number; text: string }[] = [];
   for (const p of files) {
     const raw = await ctx.repo.read(p);
-    const text = p.match(/\.(ts|tsx|js|jsx|mjs|cjs)$/) ? stripStringsAndComments(raw) : raw;
+    const text = p.match(/\.(ts|tsx|js|jsx|mjs|cjs)$/) ? stripStringsAndComments(raw, keepStrings) : raw;
     const m = re.exec(text);
     if (m) out.push({ path: p, line: lineOf(raw, m.index), text: raw });
     if (out.length >= limit) break;
@@ -550,6 +589,7 @@ async function deploymentChecks(ctx: Ctx): Promise<CheckResult[]> {
     ctx.serverFiles.concat(ctx.allCode).filter((p, i, a) => a.indexOf(p) === i && !TEST_FILE_RE.test(p) && !/config|\.env|README/i.test(p)),
     /["'`]https?:\/\/(localhost|127\.0\.0\.1):\d+/,
     5,
+    true,
   );
   const lhBase = { id: "no-hardcoded-localhost", category: "reliability" as const, area: "deployment_config" as const, label: "No hardcoded localhost URLs" };
   if (localhost.length === 0) out.push(pass(lhBase, "No hardcoded localhost URLs in application code."));

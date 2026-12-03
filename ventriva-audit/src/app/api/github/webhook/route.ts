@@ -25,19 +25,19 @@ export async function POST(req: Request) {
   const installationId = payload.installation?.id;
 
   if (event === "installation" && installationId) {
-    if (payload.action === "deleted") await db.from("github_installations").delete().eq("id", installationId);
+    if (payload.action === "deleted") await db.rpc("disconnect_github_installation", { p_installation_id: installationId });
     if (payload.action === "suspend") await db.from("github_installations").update({ suspended_at: new Date().toISOString() }).eq("id", installationId);
     if (payload.action === "unsuspend") await db.from("github_installations").update({ suspended_at: null }).eq("id", installationId);
   }
 
   if (event === "installation_repositories" && installationId) {
-    const { data } = await db.from("github_installations").select("user_id").eq("id", installationId).maybeSingle();
+    const { data } = await db.from("github_installations").select("user_id").eq("id", installationId).is("disconnected_at", null).maybeSingle();
     if (data) await syncInstallationRepos(data.user_id as string, installationId);
   }
 
   if (event === "push" && payload.repository && payload.ref?.startsWith("refs/heads/")) {
     const branch = payload.ref.slice("refs/heads/".length);
-    const { data: repos } = await db.from("repositories").select("*").eq("github_repo_id", payload.repository.id).eq("monitoring_enabled", true);
+    const { data: repos } = await db.from("repositories").select("*").eq("github_repo_id", payload.repository.id).eq("monitoring_enabled", true).is("disconnected_at", null);
     for (const repo of (repos ?? []) as RepositoryRow[]) await maybeStartMonitorScan(repo, branch);
   }
 
