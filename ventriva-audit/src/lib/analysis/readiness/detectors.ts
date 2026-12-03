@@ -118,19 +118,78 @@ export function stripStringsAndComments(src: string, keepStrings = false): strin
   return out;
 }
 
+/**
+ * Blank out Python comments and string literals while preserving exact offsets.
+ * Docstrings are strings, so a mention of an API in a comment or docstring is
+ * not treated as a call. `keepStrings` leaves literals intact for checks that
+ * must see their contents.
+ */
+function stripPythonStringsAndComments(src: string, keepStrings = false): string {
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    if (src[i] === "#") {
+      const start = i;
+      while (i < n && src[i] !== "\n") i++;
+      out += " ".repeat(i - start);
+      continue;
+    }
+    const end = pythonStringEnd(src, i);
+    if (end > i) {
+      out += keepStrings ? src.slice(i, end) : " ".repeat(end - i);
+      i = end;
+      continue;
+    }
+    out += src[i];
+    i++;
+  }
+  return out;
+}
+
+/** Index just past a Python string starting at `i`, or `i` when there isn't one. */
+function pythonStringEnd(src: string, i: number): number {
+  const boundary = i === 0 || !/\w/.test(src[i - 1]!);
+  let q = i;
+  if (boundary) {
+    let prefix = "";
+    const max = Math.min(src.length, i + 2);
+    while (q < max && /[rRuUbBfF]/.test(src[q] ?? "")) {
+      prefix += src[q]!.toLowerCase();
+      q++;
+    }
+    if (!/^(?:[rubf]|rf|fr|rb|br)$/.test(prefix)) q = i;
+  }
+  const quote = src[q];
+  if (quote !== "'" && quote !== '"') return i;
+  const triple = src[q + 1] === quote && src[q + 2] === quote;
+  let j = q + (triple ? 3 : 1);
+  const n = src.length;
+  while (j < n) {
+    if (src[j] === "\\") {
+      j = Math.min(j + 2, n);
+      continue;
+    }
+    if (src[j] === quote && (!triple || (src[j + 1] === quote && src[j + 2] === quote))) return j + (triple ? 3 : 1);
+    j++;
+  }
+  return n;
+}
+
+function sourceForSearch(path: string, raw: string, keepStrings: boolean): string {
+  if (/\.(ts|tsx|js|jsx|mjs|cjs)$/.test(path)) return stripStringsAndComments(raw, keepStrings);
+  if (path.endsWith(".py")) return stripPythonStringsAndComments(raw, keepStrings);
+  return raw;
+}
+
 async function grep(ctx: Ctx, files: string[], re: RegExp, keepStrings = false): Promise<{ path: string; line: number; text: string } | null> {
   for (const p of files) {
     const raw = await ctx.repo.read(p);
-    const text = p.match(/\.(ts|tsx|js|jsx|mjs|cjs)$/) ? stripStringsAndComments(raw, keepStrings) : raw;
+    const text = sourceForSearch(p, raw, keepStrings);
     const m = re.exec(text);
     if (m) return { path: p, line: lineOf(raw, m.index), text: raw };
   }
   return null;
-}
-
-/** The source line at a 1-based line number. */
-function lineText(text: string, line: number): string {
-  return text.split("\n")[line - 1] ?? "";
 }
 
 async function grepAll(ctx: Ctx, files: string[], re: RegExp, limit = 20, keepStrings = false): Promise<{ path: string; line: number; text: string }[]> {
@@ -140,6 +199,101 @@ async function grepAll(ctx: Ctx, files: string[], re: RegExp, limit = 20, keepSt
     const text = p.match(/\.(ts|tsx|js|jsx|mjs|cjs)$/) ? stripStringsAndComments(raw, keepStrings) : raw;
     const m = re.exec(text);
     if (m) out.push({ path: p, line: lineOf(raw, m.index), text: raw });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/** The keyword has to introduce the allowlist (`origins =`, `cors(`, …), not merely share the line. */
+const CORS_ALLOWLIST_RE = /\b(?:allow_origins|origins)\s*[:=]|\bcors\w*\s*[:=(\[]|\bCORSMiddleware\b/i;
+const HTTP_CALL_RE = /\b(?:fetch|axios|httpx|requests|got|ky|superagent)\b|\.(?:get|post|put|patch|delete|head|request)\s*\(/i;
+
+function withoutLineComment(line: string): string {
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#") return line.slice(0, i);
+  }
+  return line;
+}
+
+/**
+ * True when the URL at `index` is a CORS allowlist entry rather than a request
+ * target. The decision uses the statement that owns the URL (including a list
+ * opened on an earlier line), so a later request in the same file is still
+ * reported and a comment or path that merely contains "cors" is not.
+ */
+function isCorsAllowlistUrl(src: string, index: number): boolean {
+  const lineStart = src.lastIndexOf("\n", Math.max(0, index - 1)) + 1;
+  const prefix = withoutLineComment(src.slice(lineStart, index));
+  if (HTTP_CALL_RE.test(prefix)) return false;
+  if (CORS_ALLOWLIST_RE.test(prefix)) return true;
+
+  const stack: number[] = [];
+  let i = 0;
+  while (i < index) {
+    const ch = src[i]!;
+    if (ch === "#") {
+      while (i < index && src[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const triple = (ch === "'" || ch === '"') && src[i + 1] === ch && src[i + 2] === ch;
+      i += triple ? 3 : 1;
+      while (i < index) {
+        if (src[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (triple ? src[i] === ch && src[i + 1] === ch && src[i + 2] === ch : src[i] === ch) {
+          i += triple ? 3 : 1;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "[" || ch === "(" || ch === "{") stack.push(i);
+    else if (
+      (ch === "]" && stack.length > 0 && src[stack[stack.length - 1]!] === "[") ||
+      (ch === ")" && stack.length > 0 && src[stack[stack.length - 1]!] === "(") ||
+      (ch === "}" && stack.length > 0 && src[stack[stack.length - 1]!] === "{")
+    ) stack.pop();
+    i++;
+  }
+  const openerAt = stack[stack.length - 1];
+  if (openerAt === undefined) return false;
+  const opener = withoutLineComment(src.slice(src.lastIndexOf("\n", openerAt - 1) + 1, openerAt));
+  if (HTTP_CALL_RE.test(opener)) return false;
+  return CORS_ALLOWLIST_RE.test(opener);
+}
+
+/** First real localhost URL per file. Allowlist entries do not consume the limit or hide a later request. */
+async function hardcodedLocalhostHits(ctx: Ctx, files: string[], limit: number): Promise<{ path: string; line: number; text: string }[]> {
+  const out: { path: string; line: number; text: string }[] = [];
+  const re = /["'`]https?:\/\/(?:localhost|127\.0\.0\.1):\d+/g;
+  for (const p of files) {
+    const raw = await ctx.repo.read(p);
+    const text = sourceForSearch(p, raw, true);
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      if (isCorsAllowlistUrl(text, m.index)) continue;
+      out.push({ path: p, line: lineOf(raw, m.index), text: raw });
+      break;
+    }
     if (out.length >= limit) break;
   }
   return out;
@@ -552,11 +706,12 @@ async function deploymentChecks(ctx: Ctx): Promise<CheckResult[]> {
 
   const valBase = { id: "env-validation", category: "reliability" as const, area: "deployment_config" as const, label: "Environment validated at startup" };
   // Pydantic validates env the same way zod does for Node: a BaseSettings class
-  // with model/field validators that raise when a required variable is missing.
+  // whose own body declares a field or model validator. A validator on an
+  // ordinary request model does not load or check the environment.
   const validated =
     hasDep(ctx, ...ENV_VALIDATION) ??
     (await grep(ctx, ctx.allCode, /z\.object\([\s\S]{0,400}process\.env|\.parse\(process\.env\)|safeParse\(process\.env\)/))?.path ??
-    (await grep(ctx, ctx.allCode, /(class\s+\w+\s*\(\s*BaseSettings\s*\)|@model_validator|@field_validator)/))?.path;
+    (await grep(ctx, ctx.allCode, /class\s+\w+\s*\(\s*BaseSettings\s*\)\s*:[^\n]*\n(?:(?:[ \t]*\n)|(?:[ \t]+[^\n]*\n))*?[ \t]+@(?:model_validator|field_validator)\b/))?.path;
   if (!usesEnv) out.push(na(valBase, "No environment variable usage found."));
   else if (validated) out.push(pass(valBase, `Environment validation found (${validated}).`));
   else out.push(absence(ctx, valBase, "low", "Environment variables are not validated at startup", "A missing or malformed variable fails at the moment a customer hits that code path instead of at deploy time.", "Validate env once at startup with a schema (zod / @t3-oss/env, or Pydantic BaseSettings with validators) and fail the deploy if anything is missing.", ENV_VALIDATION.map(String)));
@@ -605,18 +760,11 @@ async function deploymentChecks(ctx: Ctx): Promise<CheckResult[]> {
   if (ci.length > 0) out.push(pass(ciBase, `${ci.length} CI config file(s).`));
   else out.push(absence(ctx, ciBase, "medium", "No CI pipeline", "Nothing automatically checks that main builds and tests pass before it deploys.", "Add a GitHub Actions workflow that installs with the lockfile, type-checks, runs tests and builds on every pull request.", [".github/workflows/*.yml"]));
 
-  const localhostHits = await grepAll(
+  const localhost = await hardcodedLocalhostHits(
     ctx,
     ctx.serverFiles.concat(ctx.allCode).filter((p, i, a) => a.indexOf(p) === i && !TEST_FILE_RE.test(p) && !/config|\.env|README/i.test(p)),
-    /["'`]https?:\/\/(localhost|127\.0\.0\.1):\d+/,
     5,
-    true,
   );
-  // A localhost URL in a CORS allowlist is not an outgoing request: it only
-  // says which browser origins may call the API, and a localhost-only list
-  // in production restricts access rather than breaking requests. Only
-  // localhost URLs used as request targets (fetch, axios, httpx, …) count.
-  const localhost = localhostHits.filter((x) => !/origins|allow_origins|cors/i.test(lineText(x.text, x.line)));
   const lhBase = { id: "no-hardcoded-localhost", category: "reliability" as const, area: "deployment_config" as const, label: "No hardcoded localhost URLs" };
   if (localhost.length === 0) out.push(pass(lhBase, "No hardcoded localhost URLs in application code (CORS allowlists excluded)."));
   else {
