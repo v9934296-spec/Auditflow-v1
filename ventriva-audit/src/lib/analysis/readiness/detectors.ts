@@ -118,10 +118,74 @@ export function stripStringsAndComments(src: string, keepStrings = false): strin
   return out;
 }
 
+/**
+ * Blank out Python comments and string literals while preserving exact offsets.
+ * Docstrings are strings, so a mention of an API in a comment or docstring is
+ * not treated as a call. `keepStrings` leaves literals intact for checks that
+ * must see their contents.
+ */
+function stripPythonStringsAndComments(src: string, keepStrings = false): string {
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    if (src[i] === "#") {
+      const start = i;
+      while (i < n && src[i] !== "\n") i++;
+      out += " ".repeat(i - start);
+      continue;
+    }
+    const end = pythonStringEnd(src, i);
+    if (end > i) {
+      out += keepStrings ? src.slice(i, end) : " ".repeat(end - i);
+      i = end;
+      continue;
+    }
+    out += src[i];
+    i++;
+  }
+  return out;
+}
+
+/** Index just past a Python string starting at `i`, or `i` when there isn't one. */
+function pythonStringEnd(src: string, i: number): number {
+  const boundary = i === 0 || !/\w/.test(src[i - 1]!);
+  let q = i;
+  if (boundary) {
+    let prefix = "";
+    const max = Math.min(src.length, i + 2);
+    while (q < max && /[rRuUbBfF]/.test(src[q] ?? "")) {
+      prefix += src[q]!.toLowerCase();
+      q++;
+    }
+    if (!/^(?:[rubf]|rf|fr|rb|br)$/.test(prefix)) q = i;
+  }
+  const quote = src[q];
+  if (quote !== "'" && quote !== '"') return i;
+  const triple = src[q + 1] === quote && src[q + 2] === quote;
+  let j = q + (triple ? 3 : 1);
+  const n = src.length;
+  while (j < n) {
+    if (src[j] === "\\") {
+      j = Math.min(j + 2, n);
+      continue;
+    }
+    if (src[j] === quote && (!triple || (src[j + 1] === quote && src[j + 2] === quote))) return j + (triple ? 3 : 1);
+    j++;
+  }
+  return n;
+}
+
+function sourceForSearch(path: string, raw: string, keepStrings: boolean): string {
+  if (/\.(ts|tsx|js|jsx|mjs|cjs)$/.test(path)) return stripStringsAndComments(raw, keepStrings);
+  if (path.endsWith(".py")) return stripPythonStringsAndComments(raw, keepStrings);
+  return raw;
+}
+
 async function grep(ctx: Ctx, files: string[], re: RegExp, keepStrings = false): Promise<{ path: string; line: number; text: string } | null> {
   for (const p of files) {
     const raw = await ctx.repo.read(p);
-    const text = p.match(/\.(ts|tsx|js|jsx|mjs|cjs)$/) ? stripStringsAndComments(raw, keepStrings) : raw;
+    const text = sourceForSearch(p, raw, keepStrings);
     const m = re.exec(text);
     if (m) return { path: p, line: lineOf(raw, m.index), text: raw };
   }
@@ -135,6 +199,164 @@ async function grepAll(ctx: Ctx, files: string[], re: RegExp, limit = 20, keepSt
     const text = p.match(/\.(ts|tsx|js|jsx|mjs|cjs)$/) ? stripStringsAndComments(raw, keepStrings) : raw;
     const m = re.exec(text);
     if (m) out.push({ path: p, line: lineOf(raw, m.index), text: raw });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/** Plural and explicit CORS forms. Singular `origin` is separate so `origin: string` is not an allowlist. */
+const CORS_ALLOWLIST_RE = /\b(?:allow_origins|origins)\s*[:=]|\bcors\w*\s*[:=(\[]|\bCORSMiddleware\b/i;
+const HTTP_CALL_RE = /\b(?:fetch|axios|httpx|requests|got|ky|superagent)\b|\.(?:get|post|put|patch|delete|head|request)\s*\(/i;
+
+/**
+ * True when this fragment introduces the allowlist value at its end.
+ * `cors(`, `origins =`, and `allow_origins=` match anywhere. Singular `origin:`
+ * or `origin =` counts only while that value still owns the end of the fragment,
+ * so `handler(origin: string)` does not hide a URL later in the function.
+ */
+function introducesCorsAllowlist(segment: string): boolean {
+  if (CORS_ALLOWLIST_RE.test(segment)) return true;
+  const re = /\borigin\s*[:=]/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(segment)) !== null) {
+    if (originValueOwnsRest(segment.slice(m.index + m[0].length))) return true;
+  }
+  return false;
+}
+
+/** True when text after `origin:` / `origin =` is still that value when the slice ends. */
+function originValueOwnsRest(after: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < after.length; i++) {
+    const ch = after[i]!;
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      i++;
+      while (i < after.length) {
+        if (after[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (after[i] === quote) break;
+        i++;
+      }
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth++;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth === 0) return false;
+      depth--;
+      continue;
+    }
+    if (depth > 0) continue;
+    if (ch === "," || ch === ";") return false;
+    if (ch === "=") {
+      if (after[i + 1] === ">") continue;
+      if (after[i + 1] === "=") {
+        i++;
+        if (after[i + 1] === "=") i++;
+        continue;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+function withoutLineComment(line: string): string {
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#") return line.slice(0, i);
+  }
+  return line;
+}
+
+/**
+ * True when the URL at `index` is a CORS allowlist entry rather than a request
+ * target. The decision uses the statement that owns the URL, including a list
+ * opened on an earlier line and any still-open outer bracket (`cors({ origin: […] })`),
+ * so a later request in the same file is still reported and a comment or path
+ * that merely contains "cors" is not.
+ */
+function isCorsAllowlistUrl(src: string, index: number): boolean {
+  const lineStart = src.lastIndexOf("\n", Math.max(0, index - 1)) + 1;
+  const prefix = withoutLineComment(src.slice(lineStart, index));
+  if (HTTP_CALL_RE.test(prefix)) return false;
+  if (introducesCorsAllowlist(prefix)) return true;
+
+  const stack: number[] = [];
+  let i = 0;
+  while (i < index) {
+    const ch = src[i]!;
+    if (ch === "#") {
+      while (i < index && src[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const triple = (ch === "'" || ch === '"') && src[i + 1] === ch && src[i + 2] === ch;
+      i += triple ? 3 : 1;
+      while (i < index) {
+        if (src[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (triple ? src[i] === ch && src[i + 1] === ch && src[i + 2] === ch : src[i] === ch) {
+          i += triple ? 3 : 1;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "[" || ch === "(" || ch === "{") stack.push(i);
+    else if (
+      (ch === "]" && stack.length > 0 && src[stack[stack.length - 1]!] === "[") ||
+      (ch === ")" && stack.length > 0 && src[stack[stack.length - 1]!] === "(") ||
+      (ch === "}" && stack.length > 0 && src[stack[stack.length - 1]!] === "{")
+    ) stack.pop();
+    i++;
+  }
+  // The innermost `[` often has no keyword; `cors(` or `origin:` may own an outer bracket.
+  // An HTTP call closer than that allowlist still owns the URL.
+  for (let frame = stack.length - 1; frame >= 0; frame--) {
+    const openerAt = stack[frame]!;
+    const opener = withoutLineComment(src.slice(src.lastIndexOf("\n", openerAt - 1) + 1, openerAt));
+    if (HTTP_CALL_RE.test(opener)) return false;
+    if (introducesCorsAllowlist(opener)) return true;
+  }
+  return false;
+}
+
+/** First real localhost URL per file. Allowlist entries do not consume the limit or hide a later request. */
+async function hardcodedLocalhostHits(ctx: Ctx, files: string[], limit: number): Promise<{ path: string; line: number; text: string }[]> {
+  const out: { path: string; line: number; text: string }[] = [];
+  const re = /["'`]https?:\/\/(?:localhost|127\.0\.0\.1):\d+/g;
+  for (const p of files) {
+    const raw = await ctx.repo.read(p);
+    const text = sourceForSearch(p, raw, true);
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      if (isCorsAllowlistUrl(text, m.index)) continue;
+      out.push({ path: p, line: lineOf(raw, m.index), text: raw });
+      break;
+    }
     if (out.length >= limit) break;
   }
   return out;
@@ -212,14 +434,20 @@ const ANALYTICS: (string | RegExp)[] = ["posthog-js", "posthog-node", "posthog-r
 const EMAIL: (string | RegExp)[] = ["resend", "@sendgrid/mail", "postmark", "nodemailer", /^@react-email\//, "mailgun.js", "loops", "@aws-sdk/client-ses", "@react-email/components"];
 const ENV_VALIDATION: (string | RegExp)[] = [/^@t3-oss\/env/, "envalid", "env-var", "znv", "@julr/vite-plugin-validate-env"];
 
+/** Signals of a hand-rolled auth implementation: verifying an identity-provider token, or issuing/verifying sessions with JWTs. Presence proves accounts exist; it does not prove the implementation is secure, so the pass names what was found instead of claiming a vetted provider. */
+const CUSTOM_AUTH_RE = /\b(verify_oauth2_token|verify_google_id_token|verifyIdToken|OAuth2PasswordBearer|jwt\.encode|jwt\.decode|create_access_token|get_current_user)\b/;
+
 async function authChecks(ctx: Ctx): Promise<CheckResult[]> {
   const out: CheckResult[] = [];
   const base = { id: "auth-provider", category: "launch_readiness" as const, area: "auth" as const, label: "Authentication provider in place" };
   const provider = hasDep(ctx, ...AUTH_DEPS) ?? ((await grep(ctx, ctx.allCode, /\bsupabase\.auth\.(signIn|signUp|getUser)/)) ? "@supabase/supabase-js (auth)" : null);
+  const customAuth = provider ? null : await grep(ctx, ctx.allCode, CUSTOM_AUTH_RE);
   out.push(
     provider
       ? pass(base, `Detected ${provider}.`)
-      : absence(ctx, base, "high", "No authentication provider detected", "Paying customers need accounts. No known auth library or Supabase/Firebase auth usage was found, so either auth is missing or it is custom-built (which carries much higher risk).", "Adopt a maintained auth provider (Supabase Auth, Clerk, Auth.js, Better Auth). If auth is custom, have it reviewed specifically: password hashing (argon2/bcrypt), session expiry, CSRF and rate-limited login.", AUTH_DEPS.map(String)),
+      : customAuth
+        ? pass(base, `Custom authentication detected (${customAuth.path}) — accounts exist, but this audit did not verify the implementation's security (token verification, session expiry, rate limits).`)
+        : absence(ctx, base, "high", "No authentication provider detected", "Paying customers need accounts. No known auth library or Supabase/Firebase auth usage was found, so either auth is missing or it is custom-built (which carries much higher risk).", "Adopt a maintained auth provider (Supabase Auth, Clerk, Auth.js, Better Auth). If auth is custom, have it reviewed specifically: password hashing (argon2/bcrypt), session expiry, CSRF and rate-limited login.", AUTH_DEPS.map(String)),
   );
 
   // Supabase RLS
@@ -519,8 +747,13 @@ async function deploymentChecks(ctx: Ctx): Promise<CheckResult[]> {
   const rootPkg = ctx.pkgs.find((p) => p.path === "package.json") ?? ctx.pkgs[0];
 
   const buildBase = { id: "build-script", category: "launch_readiness" as const, area: "deployment_config" as const, label: "Production build script" };
+  // Mobile apps build through EAS / Expo rather than a `build` script: eas.json
+  // defines the production build, so its presence is a reproducible build path.
+  const mobileBuild =
+    ctx.repo.has("eas.json") || ctx.pkgs.some((p) => Object.values(p.pkg.scripts ?? {}).some((s) => /eas build|expo build/.test(s)));
   if (!nodeProject) out.push(na(buildBase, "Not a Node.js project."));
   else if (ctx.pkgs.some((p) => p.pkg.scripts?.build)) out.push(pass(buildBase, "`build` script defined."));
+  else if (mobileBuild) out.push(pass(buildBase, "Mobile build configured via EAS (eas.json)."));
   else out.push(absence(ctx, buildBase, "high", "No `build` script in package.json", "Hosting providers run a build command. Without one, deployments are manual and unreproducible.", 'Add a `"build"` script (e.g. `"next build"`) and make sure it passes locally from a clean checkout.', ["scripts.build"]));
 
   const lockBase = { id: "lockfile", category: "reliability" as const, area: "deployment_config" as const, label: "Dependency lockfile committed" };
@@ -535,10 +768,16 @@ async function deploymentChecks(ctx: Ctx): Promise<CheckResult[]> {
   else out.push(absence(ctx, envExBase, "medium", "No .env.example documenting required environment variables", "Deploying to a new environment (or recovering from an incident) requires guessing which variables are needed. Missing variables usually surface as runtime crashes in production.", "Commit a `.env.example` listing every variable with placeholder values and a one-line comment each.", [".env.example", ".env.sample"]));
 
   const valBase = { id: "env-validation", category: "reliability" as const, area: "deployment_config" as const, label: "Environment validated at startup" };
-  const validated = hasDep(ctx, ...ENV_VALIDATION) ?? (await grep(ctx, ctx.allCode, /z\.object\([\s\S]{0,400}process\.env|\.parse\(process\.env\)|safeParse\(process\.env\)/))?.path;
+  // Pydantic validates env the same way zod does for Node: a BaseSettings class
+  // whose own body declares a field or model validator. A validator on an
+  // ordinary request model does not load or check the environment.
+  const validated =
+    hasDep(ctx, ...ENV_VALIDATION) ??
+    (await grep(ctx, ctx.allCode, /z\.object\([\s\S]{0,400}process\.env|\.parse\(process\.env\)|safeParse\(process\.env\)/))?.path ??
+    (await grep(ctx, ctx.allCode, /class\s+\w+\s*\(\s*BaseSettings\s*\)\s*:[^\n]*\n(?:(?:[ \t]*\n)|(?:[ \t]+[^\n]*\n))*?[ \t]+@(?:model_validator|field_validator)\b/))?.path;
   if (!usesEnv) out.push(na(valBase, "No environment variable usage found."));
   else if (validated) out.push(pass(valBase, `Environment validation found (${validated}).`));
-  else out.push(absence(ctx, valBase, "low", "Environment variables are not validated at startup", "A missing or malformed variable fails at the moment a customer hits that code path instead of at deploy time.", "Validate env once at startup with a schema (zod / @t3-oss/env) and fail the deploy if anything is missing.", ENV_VALIDATION.map(String)));
+  else out.push(absence(ctx, valBase, "low", "Environment variables are not validated at startup", "A missing or malformed variable fails at the moment a customer hits that code path instead of at deploy time.", "Validate env once at startup with a schema (zod / @t3-oss/env, or Pydantic BaseSettings with validators) and fail the deploy if anything is missing.", ENV_VALIDATION.map(String)));
 
   const engBase = { id: "runtime-pinned", category: "reliability" as const, area: "deployment_config" as const, label: "Runtime version pinned" };
   if (!nodeProject) out.push(na(engBase, "Not a Node.js project."));
@@ -584,15 +823,13 @@ async function deploymentChecks(ctx: Ctx): Promise<CheckResult[]> {
   if (ci.length > 0) out.push(pass(ciBase, `${ci.length} CI config file(s).`));
   else out.push(absence(ctx, ciBase, "medium", "No CI pipeline", "Nothing automatically checks that main builds and tests pass before it deploys.", "Add a GitHub Actions workflow that installs with the lockfile, type-checks, runs tests and builds on every pull request.", [".github/workflows/*.yml"]));
 
-  const localhost = await grepAll(
+  const localhost = await hardcodedLocalhostHits(
     ctx,
     ctx.serverFiles.concat(ctx.allCode).filter((p, i, a) => a.indexOf(p) === i && !TEST_FILE_RE.test(p) && !/config|\.env|README/i.test(p)),
-    /["'`]https?:\/\/(localhost|127\.0\.0\.1):\d+/,
     5,
-    true,
   );
   const lhBase = { id: "no-hardcoded-localhost", category: "reliability" as const, area: "deployment_config" as const, label: "No hardcoded localhost URLs" };
-  if (localhost.length === 0) out.push(pass(lhBase, "No hardcoded localhost URLs in application code."));
+  if (localhost.length === 0) out.push(pass(lhBase, "No hardcoded localhost URLs in application code (CORS allowlists excluded)."));
   else {
     const l = localhost[0]!;
     out.push({
@@ -614,7 +851,7 @@ async function deploymentChecks(ctx: Ctx): Promise<CheckResult[]> {
         startLine: l.line,
         endLine: l.line,
         snippet: redact(excerpt(l.text, l.line, l.line, 1)),
-        evidence: { method: "Regex match for http(s)://localhost:PORT in non-test, non-config source." },
+        evidence: { method: "Regex match for http(s)://localhost:PORT in non-test, non-config source, excluding CORS allowlists." },
         fingerprintKey: localhost.map((x) => x.path).sort().join(","),
       },
     });
