@@ -19,7 +19,7 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
   const db = await supabaseServer();
   const [{ data: ent }, { data: installs }, { data: repos }, { data: audits }, { data: alerts }] = await Promise.all([
     db.from("entitlements").select("*").eq("user_id", user.id).single(),
-    db.from("github_installations").select("id, account_login, suspended_at"),
+    db.from("github_installations").select("id, account_login, suspended_at").is("disconnected_at", null),
     db.from("repositories").select("*").order("full_name"),
     db.from("audits").select("*").order("created_at", { ascending: false }).limit(50),
     db.from("alerts").select("*").is("read_at", null).order("created_at", { ascending: false }).limit(5),
@@ -85,15 +85,20 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
           <p className="mx-auto mt-2 max-w-md text-ink-soft">Install the app on the repositories you want inspected. It gets read-only access to code and metadata, and nothing else.</p>
           <a href="/api/github/install" className={`${buttonStyles({ size: "lg" })} mt-6`}>Connect GitHub</a>
         </section>
-      ) : (
+      ) : null}
+      {(installs ?? []).length > 0 || repoList.length > 0 ? (
         <section className="mt-6">
-          <div className="mb-3 flex items-center justify-between">
-            <p className="text-sm text-ink-soft">Connected: {(installs ?? []).map((i) => i.account_login as string).join(", ")}</p>
-            <div className="flex gap-2">
-              <PostButton endpoint="/api/repos/sync" variant="ghost" size="sm" pendingLabel="Refreshing…">Refresh list</PostButton>
-              <a href="/api/github/install" className={buttonStyles({ variant: "outline", size: "sm" })}>Add repositories</a>
+          {(installs ?? []).length > 0 ? (
+            <div className="mb-3 flex items-center justify-between">
+              <p className="text-sm text-ink-soft">Connected: {(installs ?? []).map((i) => i.account_login as string).join(", ")}</p>
+              <div className="flex gap-2">
+                <PostButton endpoint="/api/repos/sync" variant="ghost" size="sm" pendingLabel="Refreshing…">Refresh list</PostButton>
+                <a href="/api/github/install" className={buttonStyles({ variant: "outline", size: "sm" })}>Add repositories</a>
+              </div>
             </div>
-          </div>
+          ) : (
+            <p className="mb-3 text-sm text-ink-soft">Previously inspected repositories (disconnected from GitHub; past reports remain available)</p>
+          )}
           {repoList.length === 0 ? (
             <p className="rounded-[var(--radius-sm)] border border-rule bg-sheet p-6 text-ink-soft">No repositories shared yet. Choose Add repositories and select at least one.</p>
           ) : (
@@ -106,7 +111,7 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
                   <li key={r.id} className="grid gap-4 p-4 md:grid-cols-[1fr_auto] md:items-center">
                     <div className="min-w-0">
                       <Link href={`/dashboard/repos/${r.id}`} className="font-semibold underline-offset-4 hover:underline">{r.full_name}</Link>
-                      <span className="ml-2 text-xs text-ink-soft">{r.is_private ? "private" : "public"}, {r.default_branch}</span>
+                      <span className="ml-2 text-xs text-ink-soft">{r.is_private ? "private" : "public"}, {r.default_branch}{r.disconnected_at ? " · disconnected" : ""}</span>
                       <p className="mt-1 text-sm text-ink-soft">
                         {last ? (
                           <>
@@ -117,6 +122,9 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-3">
+                      {r.disconnected_at ? (
+                        <Badge>Disconnected · reports preserved</Badge>
+                      ) : (<>
                       {e && canUse(e, "free_scan") ? <PostButton endpoint="/api/audits" body={{ repositoryId: r.id, kind: "free_scan" }} redirectTo="/dashboard/audits" variant="outline" size="sm" disabled={busy}>Free scan</PostButton> : null}
                       {e && canUse(e, "full_audit") ? (
                         <PostButton endpoint="/api/audits" body={{ repositoryId: r.id, kind: "full_audit" }} redirectTo="/dashboard/audits" size="sm" disabled={busy}>Run full audit</PostButton>
@@ -133,6 +141,7 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
                         )
                       ) : null}
                       {baselineByRepo.has(r.id) ? <MonitoringToggle repoId={r.id} enabled={r.monitoring_enabled} allowed={pro} /> : null}
+                      </>)}
                     </div>
                   </li>
                 );
@@ -140,7 +149,7 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
             </ul>
           )}
         </section>
-      )}
+      ) : null}
     </div>
   );
 }

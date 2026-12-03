@@ -53,6 +53,8 @@ export class Budget {
     readonly maxInputTokens: number,
     /** Optional global guard (e.g. daily platform-wide cap). Return false to block. */
     private readonly globalGuard?: (estimateUsd: number) => Promise<boolean>,
+    /** Optional incremental persistence hook (e.g. write to usage_ledger immediately). Return false to fail closed on further calls. */
+    private readonly onUsage?: (record: UsageRecord) => Promise<boolean | void> | boolean | void,
   ) {}
 
   static estimateTokens(text: string): number {
@@ -82,7 +84,11 @@ export class Budget {
   async call(provider: LlmProvider, req: LlmRequest): Promise<LlmResponse> {
     await this.reserve(req);
     const res = await provider.complete(req);
-    this.record(provider.name, res);
+    const rec = this.record(provider.name, res);
+    if (this.onUsage) {
+      const ok = await this.onUsage(rec);
+      if (ok === false) this.exhaustedReason = "Unable to record AI usage; stopping AI review.";
+    }
     return res;
   }
 }
