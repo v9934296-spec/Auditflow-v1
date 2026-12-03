@@ -117,51 +117,40 @@ export async function extractTarball(body: ReadableStream<Uint8Array> | NodeJS.R
   const source: NodeJS.ReadableStream =
     "getReader" in body ? Readable.fromWeb(body as import("node:stream/web").ReadableStream<Uint8Array>) : body;
 
-  const writes: Promise<void>[] = [];
-  const parser = new tar.Parser({
-    strict: false,
-    onReadEntry: (entry) => {
+  const limited = source.pipe(byteLimiter(limits.maxTarballBytes));
+
+  try {
+    for await (const entry of tar.entries(limited, { strict: false })) {
       const rel = safeEntryPath(entry.path);
       if (entry.type !== "File" || rel === null) {
         if (entry.type === "SymbolicLink" || entry.type === "Link") bump("link");
-        entry.resume();
-        return;
+        continue;
       }
       const size = entry.size ?? 0;
       const reason = skipReason(rel, size, limits);
       if (reason) {
         bump(reason);
-        entry.resume();
-        return;
+        continue;
       }
       if (stats.filesExtracted >= limits.maxFiles || stats.bytesExtracted + size > limits.maxExtractedBytes) {
         stats.truncated = true;
         bump("limit_reached");
-        entry.resume();
-        return;
+        continue;
       }
       stats.filesExtracted += 1;
       stats.bytesExtracted += size;
       const dest = path.join(dir, rel);
       if (!dest.startsWith(dir + path.sep)) {
         bump("path_escape");
-        entry.resume();
-        return;
+        continue;
       }
-      writes.push(
-        (async () => {
-          await mkdir(path.dirname(dest), { recursive: true });
-          await pipeline(entry as unknown as NodeJS.ReadableStream, createWriteStream(dest, { flags: "wx", mode: 0o600 }));
-        })(),
+      await mkdir(path.dirname(dest), { recursive: true });
+      await pipeline(
+        Readable.fromWeb(entry.body as import("node:stream/web").ReadableStream<Uint8Array>),
+        createWriteStream(dest, { flags: "wx", mode: 0o600 }),
       );
-    },
-  });
-
-  try {
-    await pipeline(source, byteLimiter(limits.maxTarballBytes), parser);
-    await Promise.all(writes);
+    }
   } catch (err) {
-    await Promise.allSettled(writes);
     await cleanup();
     throw err;
   }
